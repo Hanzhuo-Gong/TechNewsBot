@@ -205,8 +205,7 @@ async def news(ctx, *, topics: str = None):
 
 @bot.command()
 async def whoistheauthor(ctx):
-    user_id = 613579114720264202
-    await ctx.send(f"<@{user_id}> Just thinking about him makes my blood boil. "
+    await ctx.send("Just thinking about him makes my blood boil. "
     "Making me implement all those weird-ass functions... "
     "I swear I want to reach through the screen and punch him in the face!")
 
