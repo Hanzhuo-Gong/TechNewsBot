@@ -1,0 +1,2 @@
+# To Activate the virtual environment.
+source .venv/Scripts/activate
