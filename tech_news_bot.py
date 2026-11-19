@@ -6,6 +6,8 @@ from discord.ext import commands
 from dotenv import load_dotenv
 from itertools import zip_longest
 from datetime import datetime, timedelta, timezone
+from ai_evaluator import summarize_articles
+from openai import OpenAIError
 
 # Load environment variables
 load_dotenv()
@@ -13,8 +15,10 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 
 # Number of articles to display
+CANDIDATE_LIMIT = 20 # Articles retrieved per topic
 NEWS_LIMIT = 5  # how many articles to display
 NEWS_DAYS = 7   # how many days back to search for articles
+DISCORD_MAX_MESSAGE_LENGTH = 2000  # Discord's message character limit
 
 HN_TOP_URL = (
     "https://hacker-news.firebaseio.com/v0/topstories.json"
@@ -83,7 +87,7 @@ async def search_topic(client, topic):
     params = {
         "query": f'"{topic}"',
         "tags": "story",
-        "hitsPerPage": NEWS_LIMIT,
+        "hitsPerPage": CANDIDATE_LIMIT,
         "numericFilters": f"created_at_i>={cutoff_timestamp}"
     }
 
@@ -141,8 +145,8 @@ def merge_articles(results):
 
             merged.append(article)
 
-            if len(merged) >= NEWS_LIMIT:
-                return merged
+            #if len(merged) >= NEWS_LIMIT:
+                #return merged
 
     return merged
 
@@ -178,9 +182,11 @@ async def news(ctx, *, topics: str = None):
                     ]
                 )
 
-                articles = merge_articles(results)
+                articles = merge_articles(results)[:NEWS_LIMIT]
                 heading = "News: " + ", ".join(topic_list)
 
+        '''
+        # Send the articles without summaries, just the titles and URLs
         if not articles:
             await ctx.send(
                 f"No recent Hacker News articles found for "
@@ -189,18 +195,61 @@ async def news(ctx, *, topics: str = None):
             return
 
         message = f"**{heading}**\n\n"
-
+        
         for index, article in enumerate(articles, start=1):
-            message += (
-                f"{index}. **{article['title']}**\n"
-                f"{article['url']}\n\n"
+                    message += (
+                        f"{index}. **{article['title']}**\n"
+                        f"{article['url']}\n\n"
+                    )
+                    
+        await ctx.send(message[:DISCORD_MAX_MESSAGE_LENGTH])
+        '''
+
+        
+        if not articles:
+            await ctx.send(
+                f"No recent Hacker News articles found for "
+                f"'{topics}' in the last {NEWS_DAYS} days."
+            )
+            return
+
+        # Ask OpenAI to summarize the selected headlines.
+        summaries = await summarize_articles(articles)
+
+        # Send the heading first
+        await ctx.send(f"**{heading}**")
+
+        # Send each article separately
+        for index, article in enumerate(articles, start=1):
+            summary = summaries.get(
+            str(article["id"]),
+            "Summary unavailable."
             )
 
-        await ctx.send(message[:2000])
+            message = (
+                f"**{index}. {article['title']}**\n\n"
+                f"**AI Summary:** {summary}\n\n"
+                f"**Source:** {article['url']}"
+            )
+
+            if len(message) <= DISCORD_MAX_MESSAGE_LENGTH:
+                await ctx.send(message)
+            else:
+                await ctx.send(
+                    f"**{index}. {article['title']}**\n"
+                    f"{article['url']}"
+                )
+                await ctx.send(
+                    f"**AI Summary:**\n{summary[:1900]}"
+                )
+        
 
     except httpx.HTTPError as error:
         print(f"News API error: {error}")
         await ctx.send("Unable to fetch news right now.")
+    except OpenAIError as error:
+        print(f"OpenAI API error: {error}")
+        await ctx.send("Unable to summarize articles right now.")
 
 
 @bot.command()
