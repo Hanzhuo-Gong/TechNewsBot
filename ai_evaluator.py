@@ -12,12 +12,13 @@ client = OpenAI(
 
 
 def _summarize_articles(articles):
-    """Call OpenAI to summarize article headlines."""
+    """Generate summaries based on article content."""
 
     article_data = [
         {
             "id": article["id"],
-            "title": article["title"]
+            "title": article["title"],
+            "content": article.get("content", "")
         }
         for article in articles
     ]
@@ -25,25 +26,33 @@ def _summarize_articles(articles):
     response = client.responses.create(
         model="gpt-4.1-mini",
         instructions=(
-            "You are a technology news assistant. "
-            "For each article, write one short sentence "
-            "explaining what its headline indicates. "
-            "Do not invent details that are not in the title. "
-            "Return a JSON object containing a 'summaries' "
-            "array. Each entry must contain 'id' and 'summary'."
+            "You are a technology news analyst. "
+            "Analyze the provided article content. "
+            "For each article, identify 2-3 important key points "
+            "and explain why the article matters to developers. "
+            "Include technical details when supported by the text. "
+            "Never invent facts or unsupported comparisons. "
+            "If article content is missing, clearly state that "
+            "a detailed summary is unavailable. "
+            "Return a JSON object with a 'summaries' array. "
+            "Each entry must contain 'id', 'key_points' "
+            "(an array of strings), and 'why_it_matters' "
+            "(a string)."
         ),
         input=(
-            "Return your response as a valid JSON object. "
-            "Here are the articles to summarize:\n"
+            "Return valid JSON for these articles:\n"
             + json.dumps(article_data)
-),
+        ),
         text={"format": {"type": "json_object"}}
     )
 
     data = json.loads(response.output_text)
 
     return {
-        str(item["id"]): item["summary"]
+        str(item["id"]): {
+            "key_points": item["key_points"],
+            "why_it_matters": item["why_it_matters"]
+        }
         for item in data["summaries"]
     }
     

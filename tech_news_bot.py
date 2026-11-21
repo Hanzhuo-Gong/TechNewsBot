@@ -1,3 +1,4 @@
+from importlib.resources import contents
 import os
 import discord
 import httpx # httpx allows Python to send HTTP requests to APIs.
@@ -8,6 +9,7 @@ from itertools import zip_longest
 from datetime import datetime, timedelta, timezone
 from ai_evaluator import summarize_articles
 from openai import OpenAIError
+from article_fetcher import fetch_article_content
 
 # Load environment variables
 load_dotenv()
@@ -205,7 +207,7 @@ async def news(ctx, *, topics: str = None):
         await ctx.send(message[:DISCORD_MAX_MESSAGE_LENGTH])
         '''
 
-        
+        '''
         if not articles:
             await ctx.send(
                 f"No recent Hacker News articles found for "
@@ -215,35 +217,66 @@ async def news(ctx, *, topics: str = None):
 
         # Ask OpenAI to summarize the selected headlines.
         summaries = await summarize_articles(articles)
+        '''
+        
+        # Fetch the full text of each selected article.
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            contents = await asyncio.gather(
+                *[
+                    fetch_article_content(client, article["url"])
+                    for article in articles
+                ]
+     )
 
-        # Send the heading first
+        # Attach extracted content to each article.
+        for article, content in zip(articles, contents):
+            article["content"] = content or ""
+
+        # Ask OpenAI to analyze the articles.
+        summaries = await summarize_articles(articles)
+
         await ctx.send(f"**{heading}**")
 
-        # Send each article separately
         for index, article in enumerate(articles, start=1):
-            summary = summaries.get(
-            str(article["id"]),
-            "Summary unavailable."
+            summary = summaries.get(str(article["id"]), {})
+
+            key_points = summary.get("key_points", [])
+            why_it_matters = summary.get(
+                "why_it_matters",
+                "Analysis unavailable."
+            )
+
+            if not article.get("content"):
+                key_points = []
+                why_it_matters = (
+                    "Full article content could not be retrieved."
+                )
+
+            points_text = "\n".join(
+                f"• {point}" for point in key_points
             )
 
             message = (
                 f"**{index}. {article['title']}**\n\n"
-                f"**AI Summary:** {summary}\n\n"
-                f"**Source:** {article['url']}"
+                f"**📌 Key Points**\n"
+                f"{points_text or 'Unavailable'}\n\n"
+                f"**💡 Why It Matters**\n"
+                f"{why_it_matters}\n\n"
+                f"**🔗 Source:** {article['url']}"
             )
 
             if len(message) <= DISCORD_MAX_MESSAGE_LENGTH:
                 await ctx.send(message)
             else:
+                # Temporary fallback for long messages.
                 await ctx.send(
                     f"**{index}. {article['title']}**\n"
                     f"{article['url']}"
                 )
                 await ctx.send(
-                    f"**AI Summary:**\n{summary[:1900]}"
+                    message[:DISCORD_MAX_MESSAGE_LENGTH - 100]
                 )
-        
-
+                
     except httpx.HTTPError as error:
         print(f"News API error: {error}")
         await ctx.send("Unable to fetch news right now.")
