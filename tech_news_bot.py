@@ -1,340 +1,162 @@
-import os
-import discord
-import httpx  # httpx allows Python to send HTTP requests to APIs.
+"""Discord command adapter. Run this file to start the bot."""
 import asyncio
+import logging
+import os
+from pathlib import Path
+
+import discord
+import httpx
 from discord.ext import commands
 from dotenv import load_dotenv
-from itertools import zip_longest
-from datetime import datetime, timedelta, timezone
-from ai_evaluator import summarize_articles, rank_articles
 from openai import OpenAIError
+
+from ai_evaluator import rank_articles, summarize_articles
 from article_fetcher import fetch_article_content
-from urllib.parse import urlparse
+from logging_config import configure_logging
+from news_service import filter_candidates, get_top_news, merge_articles, search_topic
 
-# Load environment variables
-load_dotenv()
+logger = logging.getLogger(__name__)
+NEWS_LIMIT = 5
+MAX_TOPICS = 5
+MAX_TOPIC_CHARS = 100
+VERIFICATION_LIMIT = 15
 
-TOKEN = os.getenv("DISCORD_TOKEN")
-
-# Number of articles to display
-CANDIDATE_LIMIT = 20  # Articles retrieved per topic
-NEWS_LIMIT = 5  # how many articles to display
-NEWS_DAYS = 7  # how many days back to search for articles
-DISCORD_MAX_MESSAGE_LENGTH = 2000  # Discord's message character limit
-
-HN_TOP_URL = "https://hacker-news.firebaseio.com/v0/topstories.json"
-HN_ITEM_URL = "https://hacker-news.firebaseio.com/v0/item/{}.json"
-# HN_SEARCH_URL = "https://hn.algolia.com/api/v1/search"
-HN_SEARCH_URL = "https://hn.algolia.com/api/v1/search_by_date"
-
-# Filter the search results to exclude retail product pages, which are often not relevant to tech news.
-RETAIL_URL_RULES = {
-    "amazon.com": ["/dp/", "/gp/product/"],
-    "ebay.com": ["/itm/"],
-    "walmart.com": ["/ip/"],
-    "bestbuy.com": ["/site/"],
-    "target.com": ["/p/"],
-    "etsy.com": ["/listing/"],
-    "newegg.com": ["/p/"],
-    "aliexpress.com": ["/item/"],
-    "costco.com": [".product."],
-}
-
-
-# Configure bot intents
 intents = discord.Intents.default()
 intents.message_content = True
-
-# Create bot instance
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix="!", intents=intents,
+                   allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.event
-async def on_ready():
-    print(f"Logged in as {bot.user}")
-    print("Bot is ready!")
+async def on_ready() -> None:
+    logger.info("bot_ready")
 
 
-async def get_top_news(client):
-    """Fetch general top stories from Hacker News."""
-
-    response = await client.get(HN_TOP_URL)
-    response.raise_for_status()
-
-    story_ids = response.json()[:CANDIDATE_LIMIT]
-    articles = []
-
-    for story_id in story_ids:
-        response = await client.get(HN_ITEM_URL.format(story_id))
-        response.raise_for_status()
-
-        story = response.json()
-
-        if not story or not story.get("title"):
-            continue
-
-        articles.append(
-            {
-                "id": str(story_id),
-                "title": story["title"],
-                "url": story.get("url")
-                or (f"https://news.ycombinator.com/item?id={story_id}"),
-                "published": (
-                    datetime.fromtimestamp(story["time"], timezone.utc).isoformat()
-                    if story.get("time")
-                    else None
-                ),
-                "story_text": story.get("text") or "",
-                "points": story.get("score") or 0,
-                "num_comments": story.get("descendants") or 0,
-            }
-        )
-
-    return articles
-
-
-async def search_topic(client, topic):
-    cutoff_date = datetime.now(timezone.utc) - timedelta(days=NEWS_DAYS)
-    cutoff_timestamp = int(cutoff_date.timestamp())
-
-    # Remove unnecessary whitespace.
-    topic = " ".join(topic.split())
-
-    # Choose the search strategy.
-    if len(topic.split()) == 1:
-        search_query = f'"{topic}"'
-        search_mode = "exact"
-    else:
-        search_query = topic
-        search_mode = "flexible"
-
-    print(f"Search topic: {topic}")
-    print(f"Search mode: {search_mode}")
-    print(f"Search query: {search_query}")
-
-    params = {
-        "query": search_query,
-        "tags": "story",
-        "hitsPerPage": CANDIDATE_LIMIT,
-        "numericFilters": f"created_at_i>={cutoff_timestamp}",
-    }
-
-    response = await client.get(HN_SEARCH_URL, params=params)
-    response.raise_for_status()
-
-    articles = []
-
-    for story in response.json().get("hits", []):
-        if not story.get("title"):
-            continue
-
-        story_id = story["objectID"]
-
-        articles.append(
-            {
-                "id": story_id,
-                "title": story["title"],
-                "url": story.get("url")
-                or f"https://news.ycombinator.com/item?id={story_id}",
-                "published": story.get("created_at"),
-                "story_text": story.get("story_text") or "",
-                "points": story.get("points") or 0,
-                "num_comments": story.get("num_comments") or 0,
-            }
-        )
-
-    print(f"Retrieved {len(articles)} articles for {topic}")
-
-    return articles
-
-
-def merge_articles(results):
-    """Remove duplicates and balance results across topics."""
-
-    seen_ids = set()
-    seen_titles = set()
-    merged = []
-
-    for group in zip_longest(*results):
-        for article in group:
-            if article is None:
-                continue
-
-            article_id = article["id"]
-
-            normalized_title = " ".join(article["title"].lower().split())
-
-            if article_id in seen_ids or normalized_title in seen_titles:
-                continue
-
-            seen_ids.add(article_id)
-            seen_titles.add(normalized_title)
-
-            merged.append(article)
-
-            # if len(merged) >= NEWS_LIMIT:
-            # return merged
-
-    return merged
-
-
-def is_retail_listing(url):
-    """Determine whether a URL is a known retail listing."""
-
-    parsed_url = urlparse(url)
-
-    domain = (parsed_url.hostname or "").lower()
-    path = parsed_url.path.lower()
-
-    for retail_domain, patterns in RETAIL_URL_RULES.items():
-
-        if domain == retail_domain or domain.endswith("." + retail_domain):
-            if any(pattern in path for pattern in patterns):
-                return True
-
-    return False
-
-
-def filter_candidates(articles):
-    """Remove unwanted articles before AI evaluation."""
-
-    filtered = []
-
-    for article in articles:
-
-        if is_retail_listing(article["url"]):
-            print(f"Rejected retail listing: {article['title']}")
-            continue
-
-        filtered.append(article)
-
-    return filtered
+async def send_text(ctx: commands.Context, text: str) -> None:
+    """Deliver all content within Discord's 2,000 character limit."""
+    while text:
+        end = min(len(text), 2000)
+        if end < len(text):
+            boundary = text.rfind("\n", 0, end)
+            if boundary > 0:
+                end = boundary + 1
+        await ctx.send(text[:end])
+        text = text[end:]
 
 
 @bot.command()
-async def news(ctx, *, topics: str = None):
+@commands.max_concurrency(1, per=commands.BucketType.user, wait=False)
+@commands.cooldown(1, 30, commands.BucketType.user)
+async def news(ctx: commands.Context, *, topics: str | None = None) -> None:
+    """Get general tech news or search up to five comma-separated topics."""
+    topic_list = list(dict.fromkeys(
+        " ".join(topic.split()) for topic in (topics or "").split(",") if topic.strip()
+    ))
+    if topics is not None and not topic_list:
+        await ctx.send("Please enter a valid topic, for example: !news Python")
+        return
+    if len(topic_list) > MAX_TOPICS or any(len(t) > MAX_TOPIC_CHARS for t in topic_list):
+        await ctx.send("Please use up to 5 topics, each at most 100 characters.")
+        return
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-
-            if not topics or not topics.strip():
-                topic_list = []
-                candidates = await get_top_news(client)
-                heading = "Top Tech News"
-
-            else:
-                topic_list = [
-                    topic.strip() for topic in topics.split(",") if topic.strip()
-                ]
-
-                if not topic_list:
-                    await ctx.send("Please enter a valid topic.")
+        async with ctx.typing():
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                if topic_list:
+                    results = await asyncio.gather(
+                        *(search_topic(client, topic) for topic in topic_list),
+                        return_exceptions=True,
+                    )
+                    successful = [r for r in results if isinstance(r, list)]
+                    if len(successful) < len(results):
+                        logger.warning("topic_search_partial_failure")
+                        await ctx.send("Some topic searches failed; showing available results.")
+                    if not successful:
+                        await ctx.send("Unable to fetch news right now. Please try again later.")
+                        return
+                    candidates = merge_articles(successful)
+                else:
+                    candidates = await get_top_news(client)
+                candidates = filter_candidates(candidates)
+                logger.info("candidates_retrieved", extra={"count": len(candidates)})
+                if not candidates:
+                    await ctx.send("No matching Hacker News articles found in the last 7 days.")
                     return
-
-                if len(topic_list) > 5:
-                    await ctx.send("Please use up to 5 topics.")
-                    return
-
-                results = await asyncio.gather(
-                    *[search_topic(client, topic) for topic in topic_list]
+                preliminary = await rank_articles(candidates, topic_list, preliminary=True)
+                verification = preliminary[:VERIFICATION_LIMIT]
+                contents = await asyncio.gather(
+                    *(fetch_article_content(client, a["url"]) for a in verification)
                 )
-
-                candidates = merge_articles(results)
-                heading = "News: " + ", ".join(topic_list)
-
-        # Remove unwanted retail listings.
-        candidates = filter_candidates(candidates)
-
-        # Check whether we retrieved any candidates.
-        if not candidates:
-            await ctx.send("No matching Hacker News articles found.")
-            return
-
-        print(f"Retrieved {len(candidates)} candidate articles.")
-
-        # Ask OpenAI to evaluate and rank the candidates.
-        ranked_articles = await rank_articles(candidates, topic_list)
-
-        # Select the best five articles.
-        articles = ranked_articles[:NEWS_LIMIT]
-
-        print(f"Qualified articles: {len(ranked_articles)}")
-        print(f"Selected articles: {len(articles)}")
-
-        if not articles:
-            await ctx.send("No articles met the AI relevance requirements.")
-            return
-
-        # Print ranking information for debugging.
-        for article in articles:
-            print(f"Score: {article['ai_score']} | " f"{article['title']}")
-
-            print(f"Reason: " f"{article['ai_evaluation'].get('reason', '')}")
-
-        # Fetch the full text of each selected article.
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            contents = await asyncio.gather(
-                *[fetch_article_content(client, article["url"]) for article in articles]
-            )
-
-        # Attach extracted content to each article.
-        for article, content in zip(articles, contents):
-            article["content"] = content or ""
-
-        # Ask OpenAI to analyze the articles.
-        summaries = await summarize_articles(articles)
-
-        await ctx.send(f"**{heading}**")
-
-        for index, article in enumerate(articles, start=1):
-            summary = summaries.get(str(article["id"]), {})
-
-            key_points = summary.get("key_points", [])
-            why_it_matters = summary.get("why_it_matters", "Analysis unavailable.")
-
-            if not article.get("content"):
-                key_points = []
-                why_it_matters = "Full article content could not be retrieved."
-
-            points_text = "\n".join(f"• {point}" for point in key_points)
-
-            message = (
-                f"**{index}. {article['title']}**\n\n"
-                f"**AI Score:** {article['ai_score']}/100\n\n"
-                f"**📌 Key Points**\n"
-                f"{points_text or 'Unavailable'}\n\n"
-                f"**💡 Why It Matters**\n"
-                f"{why_it_matters}\n\n"
-                f"**🔗 Source:** {article['url']}"
-            )
-
-            if len(message) <= DISCORD_MAX_MESSAGE_LENGTH:
-                await ctx.send(message)
-            else:
-                # Temporary fallback for long messages.
-                await ctx.send(f"**{index}. {article['title']}**\n" f"{article['url']}")
-                await ctx.send(message[: DISCORD_MAX_MESSAGE_LENGTH - 100])
-
-    except httpx.HTTPError as error:
-        print(f"News API error: {error}")
-        await ctx.send("Unable to fetch news right now.")
-    except OpenAIError as error:
-        print(f"OpenAI API error: {error}")
-        await ctx.send("Unable to summarize articles right now.")
-    except (ValueError, KeyError, TypeError) as error:
-        print(f"AI response processing error: {error}")
-        await ctx.send("Unable to process the AI evaluation.")
+                for article, content in zip(verification, contents):
+                    article["content"] = content or ""
+            # Final verification uses the downloaded content and requires direct relevance,
+            # a score of at least 80, and evidence present in the supplied source text.
+            ranked = await rank_articles(verification, topic_list)
+            articles = ranked[:NEWS_LIMIT]
+            if not articles:
+                await ctx.send("No articles met the AI relevance requirements. Try broader topics.")
+                return
+            summaries = {}
+            try:
+                with_content = [a for a in articles if a.get("content")]
+                if with_content:
+                    summaries = await summarize_articles(with_content)
+            except (OpenAIError, ValueError, KeyError, TypeError):
+                logger.warning("summary_unavailable")
+            heading = "News: " + ", ".join(topic_list) if topic_list else "Top Tech News"
+            await ctx.send(f"**{discord.utils.escape_markdown(heading)}**")
+            for index, article in enumerate(articles, 1):
+                summary = summaries.get(str(article["id"]), {})
+                points = "\n".join("• " + discord.utils.escape_markdown(p)
+                                   for p in summary.get("key_points", []))
+                explanation = summary.get("why_it_matters", "Summary unavailable.")
+                if not article.get("content"):
+                    explanation = "Full article content unavailable; relevance checked using metadata."
+                title = discord.utils.escape_markdown(article["title"])
+                await send_text(ctx, (
+                    f"**{index}. {title}**\n"
+                    f"**AI Score:** {article['ai_score']}/100\n\n"
+                    f"**Key Points**\n{points or 'Unavailable'}\n\n"
+                    f"**Why It Matters**\n{discord.utils.escape_markdown(explanation)}\n\n"
+                    f"**Source:** <{article['url']}>"
+                ))
+    except httpx.HTTPError:
+        logger.warning("news_api_unavailable")
+        await ctx.send("Unable to fetch news right now. Please try again later.")
+    except OpenAIError:
+        logger.warning("ai_api_unavailable")
+        await ctx.send("AI evaluation is unavailable right now. Please try again later.")
+    except (ValueError, KeyError, TypeError):
+        logger.warning("invalid_upstream_response")
+        await ctx.send("The news service returned an invalid response. Please try again later.")
 
 
 @bot.command()
-async def whoistheauthor(ctx):
-    await ctx.send(
-        "Just thinking about him makes my blood boil. "
-        "Making me implement all those weird-ass functions... "
-        "I swear I want to reach through the screen and punch him in the face!"
-    )
+async def whoistheauthor(ctx: commands.Context) -> None:
+    """Show the project author and source repository."""
+    await ctx.send("Created by Hanzhuo Gong: https://github.com/Hanzhuo-Gong/TechNewsBot")
 
 
-if not TOKEN:
-    raise RuntimeError("DISCORD_TOKEN is missing from .env")
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
+    if isinstance(error, commands.CommandOnCooldown):
+        await ctx.send(f"Please try again in {error.retry_after:.0f} seconds.")
+    elif isinstance(error, commands.MaxConcurrencyReached):
+        await ctx.send("Your previous news request is still running.")
+    elif isinstance(error, commands.CommandNotFound):
+        await ctx.send("Unknown command. Try !help or !news.")
+    else:
+        logger.error("command_failed", extra={"error_type": type(error).__name__})
+        await ctx.send("Unable to complete that command right now.")
 
-bot.run(TOKEN)
+
+def main() -> None:
+    load_dotenv(Path(__file__).with_name(".env"))
+    configure_logging()
+    for variable in ("DISCORD_TOKEN", "OPENAI_API_KEY"):
+        if not os.getenv(variable):
+            raise RuntimeError(f"{variable} is missing; configure your .env file")
+    bot.run(os.environ["DISCORD_TOKEN"], log_handler=None)
+
+
+if __name__ == "__main__":
+    main()

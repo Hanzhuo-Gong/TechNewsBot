@@ -1,16 +1,13 @@
+"""Best-effort article text extraction."""
+import logging
 import httpx
 from bs4 import BeautifulSoup
 
+logger = logging.getLogger(__name__)
 MAX_ARTICLE_CHARS = 12000
 
 
-import httpx
-from bs4 import BeautifulSoup
-
-MAX_ARTICLE_CHARS = 12000
-
-
-async def fetch_article_content(client, url):
+async def fetch_article_content(client: httpx.AsyncClient, url: str) -> str | None:
     """Download an article and extract readable text."""
 
     try:
@@ -60,5 +57,5 @@ async def fetch_article_content(client, url):
         return text[:MAX_ARTICLE_CHARS]
 
     except httpx.HTTPError as error:
-        print(f"Article fetch error for {url}: {error}")
+        logger.warning("article_fetch_failed", extra={"error_type": type(error).__name__})
         return None
