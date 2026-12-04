@@ -12,7 +12,7 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "event": record.getMessage(),
         }
-        for key in ("count", "story_id", "error_type"):
+        for key in ("count", "story_id", "error_type", "http_status", "error_code", "ai_stage"):
             if hasattr(record, key):
                 payload[key] = getattr(record, key)
         return json.dumps(payload)

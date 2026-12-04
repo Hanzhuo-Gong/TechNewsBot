@@ -10,9 +10,11 @@ load_dotenv(Path(__file__).with_name(".env"))
 
 def get_client() -> OpenAI:
     """Create the API client only when a request is made."""
-    return OpenAI(api_key=os.getenv("OPENAI_API_KEY"), timeout=30.0, max_retries=2)
+    return OpenAI(api_key=os.getenv("OPENAI_API_KEY"), timeout=60.0, max_retries=2)
 
 # Minimum relevance score for an article to be considered relevant.
+RANKING_BATCH_SIZE = 10
+RANKING_CONCURRENCY = 2
 MIN_PRELIMINARY_RELEVANCE_SCORE = 50
 MIN_RELEVANCE_SCORE = 80
 
@@ -260,4 +262,18 @@ def _rank_articles(articles: list[dict[str, Any]], topics: list[str], *, prelimi
 async def rank_articles(articles: list[dict[str, Any]], topics: list[str], *, preliminary: bool = False) -> list[dict[str, Any]]:
     """Rank articles without blocking the Discord event loop."""
 
-    return await asyncio.to_thread(_rank_articles, articles, topics, preliminary=preliminary)
+    # A large evaluation response can exceed the per-request read timeout.
+    # Keep each response small and bound concurrency to avoid an API burst.
+    semaphore = asyncio.Semaphore(RANKING_CONCURRENCY)
+
+    async def rank_batch(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        async with semaphore:
+            return await asyncio.to_thread(
+                _rank_articles, batch, topics, preliminary=preliminary
+            )
+
+    batches = [articles[start:start + RANKING_BATCH_SIZE]
+               for start in range(0, len(articles), RANKING_BATCH_SIZE)]
+    results = await asyncio.gather(*(rank_batch(batch) for batch in batches))
+    ranked = [article for batch in results for article in batch]
+    return sorted(ranked, key=lambda article: article["ai_score"], reverse=True)

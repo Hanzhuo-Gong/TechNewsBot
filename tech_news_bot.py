@@ -13,6 +13,7 @@ from openai import OpenAIError
 from ai_evaluator import rank_articles, summarize_articles
 from article_fetcher import fetch_article_content
 from logging_config import configure_logging
+from openai_errors import describe_openai_error
 from news_service import filter_candidates, get_top_news, merge_articles, search_topic
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,7 @@ async def news(ctx: commands.Context, *, topics: str | None = None) -> None:
     if len(topic_list) > MAX_TOPICS or any(len(t) > MAX_TOPIC_CHARS for t in topic_list):
         await ctx.send("Please use up to 5 topics, each at most 100 characters.")
         return
+    ai_stage = "preliminary_ranking"
     try:
         async with ctx.typing():
             async with httpx.AsyncClient(timeout=15.0) as client:
@@ -90,6 +92,7 @@ async def news(ctx: commands.Context, *, topics: str | None = None) -> None:
                     article["content"] = content or ""
             # Final verification uses the downloaded content and requires direct relevance,
             # a score of at least 80, and evidence present in the supplied source text.
+            ai_stage = "final_verification"
             ranked = await rank_articles(verification, topic_list)
             articles = ranked[:NEWS_LIMIT]
             if not articles:
@@ -100,7 +103,10 @@ async def news(ctx: commands.Context, *, topics: str | None = None) -> None:
                 with_content = [a for a in articles if a.get("content")]
                 if with_content:
                     summaries = await summarize_articles(with_content)
-            except (OpenAIError, ValueError, KeyError, TypeError):
+            except OpenAIError as error:
+                metadata, _ = describe_openai_error(error)
+                logger.warning("summary_unavailable", extra={**metadata, "ai_stage": "summarization"})
+            except (ValueError, KeyError, TypeError):
                 logger.warning("summary_unavailable")
             heading = "News: " + ", ".join(topic_list) if topic_list else "Top Tech News"
             await ctx.send(f"**{discord.utils.escape_markdown(heading)}**")
@@ -122,9 +128,10 @@ async def news(ctx: commands.Context, *, topics: str | None = None) -> None:
     except httpx.HTTPError:
         logger.warning("news_api_unavailable")
         await ctx.send("Unable to fetch news right now. Please try again later.")
-    except OpenAIError:
-        logger.warning("ai_api_unavailable")
-        await ctx.send("AI evaluation is unavailable right now. Please try again later.")
+    except OpenAIError as error:
+        metadata, message = describe_openai_error(error)
+        logger.warning("ai_api_unavailable", extra={**metadata, "ai_stage": ai_stage})
+        await ctx.send(message)
     except (ValueError, KeyError, TypeError):
         logger.warning("invalid_upstream_response")
         await ctx.send("The news service returned an invalid response. Please try again later.")

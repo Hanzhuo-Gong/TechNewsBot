@@ -1,4 +1,5 @@
 """News retrieval, normalization and candidate filtering."""
+
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
@@ -57,8 +58,13 @@ async def get_top_news(client: httpx.AsyncClient) -> list[Article]:
 
     for story_id, story in zip(story_ids, stories):
 
-        if (not isinstance(story, dict) or not isinstance(story.get("title"), str)
-                or not story["title"].strip() or story.get("deleted") or story.get("dead")):
+        if (
+            not isinstance(story, dict)
+            or not isinstance(story.get("title"), str)
+            or not story["title"].strip()
+            or story.get("deleted")
+            or story.get("dead")
+        ):
             continue
         try:
             published = datetime.fromtimestamp(story["time"], timezone.utc).isoformat()
@@ -94,7 +100,6 @@ async def search_topic(client: httpx.AsyncClient, topic: str) -> list[Article]:
     else:
         search_query = topic
 
-
     params = {
         "query": search_query,
         "tags": "story",
@@ -111,7 +116,12 @@ async def search_topic(client: httpx.AsyncClient, topic: str) -> list[Article]:
     if not isinstance(data, dict) or not isinstance(data.get("hits"), list):
         raise ValueError("Invalid search response")
     for story in data["hits"]:
-        if not isinstance(story, dict) or not isinstance(story.get("title"), str) or not story["title"].strip() or not story.get("objectID"):
+        if (
+            not isinstance(story, dict)
+            or not isinstance(story.get("title"), str)
+            or not story["title"].strip()
+            or not story.get("objectID")
+        ):
             continue
 
         story_id = story["objectID"]
@@ -128,7 +138,6 @@ async def search_topic(client: httpx.AsyncClient, topic: str) -> list[Article]:
                 "num_comments": story.get("num_comments") or 0,
             }
         )
-
 
     return articles
 
@@ -154,7 +163,11 @@ def merge_articles(results: list[list[Article]]) -> list[Article]:
                 normalized_url = canonical_url(article["url"])
             except (ValueError, TypeError):
                 continue
-            if article_id in seen_ids or normalized_title in seen_titles or normalized_url in seen_urls:
+            if (
+                article_id in seen_ids
+                or normalized_title in seen_titles
+                or normalized_url in seen_urls
+            ):
                 continue
 
             seen_urls.add(normalized_url)
@@ -162,7 +175,6 @@ def merge_articles(results: list[list[Article]]) -> list[Article]:
             seen_titles.add(normalized_title)
 
             merged.append(article)
-
 
     return merged
 
@@ -194,7 +206,9 @@ def filter_candidates(articles: list[Article]) -> list[Article]:
         try:
             if not isinstance(article.get("published"), str):
                 continue
-            published = datetime.fromisoformat(article["published"].replace("Z", "+00:00"))
+            published = datetime.fromisoformat(
+                article["published"].replace("Z", "+00:00")
+            )
             age = datetime.now(timezone.utc) - published
             if age < timedelta(0) or age > timedelta(days=NEWS_DAYS):
                 continue
@@ -214,10 +228,15 @@ def filter_candidates(articles: list[Article]) -> list[Article]:
 def canonical_url(url: str) -> str:
     """Collapse fragments, tracking parameters, and HTTP/HTTPS variants."""
     parsed = urlsplit(url)
-    query = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-             if not k.lower().startswith("utm_") and k.lower() not in {"fbclid", "gclid"}]
+    query = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if not k.lower().startswith("utm_") and k.lower() not in {"fbclid", "gclid"}
+    ]
     host = (parsed.hostname or "").lower().removeprefix("www.")
     port = parsed.port
     if port and port not in {80, 443}:
         host += f":{port}"
-    return urlunsplit(("https", host, parsed.path.rstrip("/"), urlencode(sorted(query)), ""))
+    return urlunsplit(
+        ("https", host, parsed.path.rstrip("/"), urlencode(sorted(query)), "")
+    )
