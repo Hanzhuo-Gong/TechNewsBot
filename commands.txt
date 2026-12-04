@@ -1,2 +1,1 @@
-# To Activate the virtual environment.
-source .venv/Scripts/activate
+See README.md for installation, commands, and testing instructions.
